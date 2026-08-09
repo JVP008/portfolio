@@ -746,46 +746,39 @@
           const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
           let selectedYear = parseInt(ghYearSelectEl ? ghYearSelectEl.value : 2026, 10);
 
-          function generateMockGitHubData(year) {
-            const contributions = [];
-            const jan1 = new Date(Date.UTC(year, 0, 1));
-            const dec31 = new Date(Date.UTC(year, 11, 31));
-            let total = 0;
-
-            for (let d = new Date(jan1); d <= dec31; d.setUTCDate(d.getUTCDate() + 1)) {
-              const yyyy = d.getUTCFullYear();
-              const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-              const dd = String(d.getUTCDate()).padStart(2, '0');
-              const dateStr = `${yyyy}-${mm}-${dd}`;
-              const dayOfWeek = d.getUTCDay();
-
-              let count = 0;
-              const hash = (d.getUTCDate() * 19 + d.getUTCMonth() * 37 + dayOfWeek * 11) % 100;
-              if (hash > 40) {
-                count = (hash % 9) + 1;
-              }
-              total += count;
-              contributions.push({ date: dateStr, count });
-            }
-
-            return { total: { [year]: total }, contributions };
-          }
-
           async function fetchGitHubData(year) {
             const yr = year || selectedYear;
+
+            // 1. Immediately render cached data if available
             try {
               const cached = localStorage.getItem(`gh_data_cache_${yr}`);
               if (cached) {
                 const parsed = JSON.parse(cached);
-                renderGitHubHeatmap(parsed, yr);
+                if (parsed && (parsed.contributions || parsed.years)) {
+                  renderGitHubHeatmap(parsed, yr);
+                }
               }
             } catch(e) {}
 
+            // 2. Primary: jogruber API (accurate, live data)
             try {
-              let res = await fetch(`/api/github?username=${GH_USERNAME}&year=${yr}`);
+              const pubRes = await fetch(`https://github-contributions-api.jogruber.de/v4/${GH_USERNAME}?y=${yr}`);
+              if (pubRes.ok) {
+                const pubData = await pubRes.json();
+                if (pubData && pubData.contributions && pubData.contributions.length > 0) {
+                  try { localStorage.setItem(`gh_data_cache_${yr}`, JSON.stringify(pubData)); } catch(e) {}
+                  renderGitHubHeatmap(pubData, yr);
+                  return;
+                }
+              }
+            } catch (e) {}
+
+            // 3. Secondary: Vercel proxy API (high availability backup)
+            try {
+              const res = await fetch(`https://github-contributions.vercel.app/api/v1/${GH_USERNAME}`);
               if (res.ok) {
                 const data = await res.json();
-                if (data && (data.contributions || data.data)) {
+                if (data && data.contributions && data.contributions.length > 0) {
                   try { localStorage.setItem(`gh_data_cache_${yr}`, JSON.stringify(data)); } catch(e) {}
                   renderGitHubHeatmap(data, yr);
                   return;
@@ -793,17 +786,21 @@
               }
             } catch (e) {}
 
+            // 4. Tertiary: Serverless route (if deployed on Vercel/Netlify)
             try {
-              const pubRes = await fetch(`https://github-contributions-api.jogruber.de/v4/${GH_USERNAME}?y=${yr}`);
-              if (pubRes.ok) {
-                const pubData = await pubRes.json();
-                try { localStorage.setItem(`gh_data_cache_${yr}`, JSON.stringify(pubData)); } catch(e) {}
-                renderGitHubHeatmap(pubData, yr);
-                return;
+              let res = await fetch(`/api/github?username=${GH_USERNAME}&year=${yr}`);
+              if (res.ok) {
+                const data = await res.json();
+                if (data && data.contributions) {
+                  try { localStorage.setItem(`gh_data_cache_${yr}`, JSON.stringify(data)); } catch(e) {}
+                  renderGitHubHeatmap(data, yr);
+                  return;
+                }
               }
             } catch (e) {}
 
-            renderGitHubHeatmap(generateMockGitHubData(yr), yr);
+            // 5. Fallback: Clean empty state for the year if offline/unavailable
+            renderGitHubHeatmap({ total: { [yr]: 0 }, contributions: [] }, yr);
           }
 
           function renderGitHubHeatmap(data, targetYear) {
@@ -812,11 +809,31 @@
 
             const yr = targetYear || selectedYear;
             const contributions = data.contributions || [];
-            const totalContributions = data.total ? (data.total[yr] || Object.values(data.total).reduce((a, b) => a + b, 0)) : 0;
+
+            // Extract total contributions accurately across different API schemas
+            let totalContributions = 0;
+            if (Array.isArray(data.years)) {
+              const yrObj = data.years.find(y => y.year == yr);
+              if (yrObj && typeof yrObj.total === 'number') totalContributions = yrObj.total;
+            } else if (data.total) {
+              if (typeof data.total[yr] === 'number') {
+                totalContributions = data.total[yr];
+              } else if (typeof data.total === 'number') {
+                totalContributions = data.total;
+              } else {
+                totalContributions = Object.values(data.total).reduce((a, b) => (typeof b === 'number' ? a + b : a), 0);
+              }
+            }
 
             const dateMap = {};
             contributions.forEach(day => {
-              dateMap[day.date] = day.count;
+              if (day && day.date) {
+                const cnt = typeof day.count === 'number' ? day.count : 0;
+                dateMap[day.date] = cnt;
+                if (!totalContributions && day.date.startsWith(yr + '-')) {
+                  totalContributions += cnt;
+                }
+              }
             });
 
             const jan1 = new Date(Date.UTC(yr, 0, 1));
@@ -843,7 +860,7 @@
               const dayOfWeek = curr.getUTCDay();
               const month = curr.getUTCMonth();
 
-              const count = (yyyy === yr && dateMap[dateStr]) ? dateMap[dateStr] : 0;
+              const count = (yyyy === yr && typeof dateMap[dateStr] === 'number') ? dateMap[dateStr] : 0;
 
               let lvlClass = 'gh-lvl-0';
               if (count >= 10) lvlClass = 'gh-lvl-4';
@@ -888,7 +905,7 @@
               ghMonthLabelsEl.appendChild(span);
             }
 
-            ghCountEl.textContent = `${totalContributions} contributions in ${yr}`;
+            ghCountEl.textContent = `${totalContributions.toLocaleString()} contributions in ${yr}`;
           }
 
           function showGhTooltip(e) {
@@ -1160,8 +1177,8 @@
           fetchCodeforcesData();
         })();
 
-        // ── Unique Visitor Counter (IP-based dedup via ipify + Abacus API) ──
-        // Tracks both today's unique visitors and total unique visitors
+        // ── Unique Visitor Counter (Persistent Device ID + Abacus API) ──
+        // Tracks both today's unique visitors and total unique visitors reliably
         (function initUniqueVisitorCounter() {
           var todayEl = document.getElementById('visitor-count-today');
           var totalEl = document.getElementById('visitor-count-total');
@@ -1169,32 +1186,29 @@
           if (!todayEl || !totalEl || !counterWidget) return;
 
           var COUNTER_NS = 'jvp008-portfolio';
-          var TOTAL_KEY = 'unique-visits-v4';
-          var TODAY_STR = new Date().toISOString().slice(0, 10); // 'YYYY-MM-DD'
-          var DAILY_KEY = 'daily-v3-' + TODAY_STR;
+          var TOTAL_KEY = 'unique-visits-v5';
+
+          // Use local date (YYYY-MM-DD) so day roll-over aligns with visitor's calendar day
+          var now = new Date();
+          var year = now.getFullYear();
+          var month = String(now.getMonth() + 1).padStart(2, '0');
+          var day = String(now.getDate()).padStart(2, '0');
+          var TODAY_STR = year + '-' + month + '-' + day;
+          var DAILY_KEY = 'daily-v5-' + TODAY_STR;
 
           var BASE_URL = 'https://abacus.jasoncameron.dev';
           var API_HIT_TOTAL = BASE_URL + '/hit/' + COUNTER_NS + '/' + TOTAL_KEY;
           var API_GET_TOTAL = BASE_URL + '/get/' + COUNTER_NS + '/' + TOTAL_KEY;
           var API_HIT_DAILY = BASE_URL + '/hit/' + COUNTER_NS + '/' + DAILY_KEY;
           var API_GET_DAILY = BASE_URL + '/get/' + COUNTER_NS + '/' + DAILY_KEY;
-          var IP_API = 'https://api.ipify.org?format=json';
 
-          // localStorage keys
-          var HASH_KEY_TOTAL = 'visitor_ip_hash_v4';
-          var HASH_KEY_DAILY = 'visitor_ip_hash_daily_v4';
-          var HASH_DATE_KEY = 'visitor_ip_hash_date_v4';
-          var CACHE_TOTAL = 'cached_visitor_total';
-          var CACHE_DAILY = 'cached_visitor_daily';
-
-          // Hash an IP string using SHA-256 via Web Crypto API
-          async function hashIP(ip) {
-            var encoder = new TextEncoder();
-            var data = encoder.encode('jvp008-salt-' + ip);
-            var hashBuffer = await crypto.subtle.digest('SHA-256', data);
-            var hashArray = Array.from(new Uint8Array(hashBuffer));
-            return hashArray.map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
-          }
+          // localStorage / sessionStorage keys
+          var KEY_DEVICE_ID = 'visitor_device_id_v5';
+          var KEY_HAS_COUNTED_TOTAL = 'visitor_counted_total_v5';
+          var KEY_LAST_VISIT_DATE = 'visitor_last_date_v5';
+          var KEY_SESSION_GUARD = 'visitor_session_v5';
+          var CACHE_TOTAL = 'cached_visitor_total_v5';
+          var CACHE_DAILY = 'cached_visitor_daily_v5';
 
           // Show the counter widget with a fade-in
           function showCounter() {
@@ -1203,15 +1217,20 @@
 
           // Display counts and cache them
           function displayTotal(count) {
-            totalEl.textContent = count.toLocaleString();
-            try { localStorage.setItem(CACHE_TOTAL, count.toString()); } catch (e) {}
+            if (typeof count === 'number' && !isNaN(count)) {
+              totalEl.textContent = count.toLocaleString();
+              try { localStorage.setItem(CACHE_TOTAL, count.toString()); } catch (e) {}
+            }
           }
           function displayDaily(count) {
-            todayEl.textContent = count.toLocaleString();
-            try { localStorage.setItem(CACHE_DAILY, count.toString()); } catch (e) {}
+            if (typeof count === 'number' && !isNaN(count)) {
+              todayEl.textContent = count.toLocaleString();
+              try { localStorage.setItem(CACHE_DAILY, count.toString()); } catch (e) {}
+            }
           }
 
-          async function safeFetch(url) {
+          // Safe GET fetch (strictly read-only)
+          async function safeGet(url) {
             try {
               var res = await fetch(url);
               if (res.ok) {
@@ -1222,85 +1241,106 @@
             return null;
           }
 
-          async function fetchCount(hitUrl, getUrl, isNewVisitor) {
-            if (isNewVisitor) {
-              var val = await safeFetch(hitUrl);
-              if (val !== null) return val;
-            }
-            var val = await safeFetch(getUrl);
-            if (val !== null) return val;
-            // If get returned null (e.g., key never hit before), initialize via hit
-            return await safeFetch(hitUrl);
+          // Safe HIT fetch (increment)
+          async function safeHit(url) {
+            try {
+              var res = await fetch(url);
+              if (res.ok) {
+                var data = await res.json();
+                if (data && typeof data.value === 'number') return data.value;
+              }
+            } catch (e) {}
+            return null;
           }
 
           async function initCounter() {
+            // First display cached values immediately if available for smooth loading
             try {
-              // Step 1: Get visitor's IP address
-              var ipRes = await fetch(IP_API);
-              if (!ipRes.ok) throw new Error('IP fetch failed');
-              var ipData = await ipRes.json();
-              var visitorIP = ipData.ip;
-
-              // Step 2: Hash the IP
-              var currentHash = await hashIP(visitorIP);
-
-              // Step 3: Check total — has this IP ever been seen?
-              var storedHashTotal = null;
-              try { storedHashTotal = localStorage.getItem(HASH_KEY_TOTAL); } catch (e) {}
-              var isNewTotal = (storedHashTotal !== currentHash);
-
-              // Step 4: Check daily — has this IP been seen today?
-              var storedHashDaily = null;
-              var storedDate = null;
-              try {
-                storedHashDaily = localStorage.getItem(HASH_KEY_DAILY);
-                storedDate = localStorage.getItem(HASH_DATE_KEY);
-              } catch (e) {}
-              var isNewDaily = (storedDate !== TODAY_STR || storedHashDaily !== currentHash);
-
-              // Step 5: Fetch counts concurrently
-              var results = await Promise.all([
-                fetchCount(API_HIT_TOTAL, API_GET_TOTAL, isNewTotal),
-                fetchCount(API_HIT_DAILY, API_GET_DAILY, isNewDaily)
-              ]);
-
-              if (isNewTotal && results[0] !== null) {
-                try { localStorage.setItem(HASH_KEY_TOTAL, currentHash); } catch (e) {}
+              var cachedTotal = localStorage.getItem(CACHE_TOTAL);
+              var cachedDaily = localStorage.getItem(CACHE_DAILY);
+              var lastDate = localStorage.getItem(KEY_LAST_VISIT_DATE);
+              if (cachedTotal) totalEl.textContent = parseInt(cachedTotal, 10).toLocaleString();
+              if (cachedDaily && lastDate === TODAY_STR) {
+                todayEl.textContent = parseInt(cachedDaily, 10).toLocaleString();
               }
-              if (isNewDaily && results[1] !== null) {
+              if (cachedTotal || cachedDaily) showCounter();
+            } catch (e) {}
+
+            try {
+              // Retrieve or generate persistent device UUID
+              var deviceId = null;
+              try {
+                deviceId = localStorage.getItem(KEY_DEVICE_ID);
+                if (!deviceId) {
+                  deviceId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+                    ? crypto.randomUUID()
+                    : 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 9);
+                  localStorage.setItem(KEY_DEVICE_ID, deviceId);
+                }
+              } catch (e) {
+                deviceId = 'session_' + Date.now().toString(36);
+              }
+
+              // Check if device has been counted for total and daily
+              var hasCountedTotal = false;
+              var lastVisitedDate = null;
+              try {
+                hasCountedTotal = localStorage.getItem(KEY_HAS_COUNTED_TOTAL) === 'true';
+                lastVisitedDate = localStorage.getItem(KEY_LAST_VISIT_DATE);
+              } catch (e) {}
+
+              // Session guard: prevent duplicate hits during page refreshes/tabs within the same session
+              var sessionHit = false;
+              try {
+                sessionHit = sessionStorage.getItem(KEY_SESSION_GUARD) === 'true';
+              } catch (e) {}
+
+              var isNewTotal = !hasCountedTotal && !sessionHit;
+              var isNewDaily = (lastVisitedDate !== TODAY_STR) && !sessionHit;
+
+              // Total count: HIT if truly new visitor, otherwise read-only GET
+              var totalPromise = isNewTotal ? safeHit(API_HIT_TOTAL) : safeGet(API_GET_TOTAL);
+
+              // Daily count: HIT if truly new today, otherwise read-only GET
+              var dailyPromise = isNewDaily ? safeHit(API_HIT_DAILY) : safeGet(API_GET_DAILY);
+
+              var results = await Promise.all([totalPromise, dailyPromise]);
+              var totalVal = results[0];
+              var dailyVal = results[1];
+
+              // Mark as counted upon successful hit or confirmation
+              if (isNewTotal && totalVal !== null) {
                 try {
-                  localStorage.setItem(HASH_KEY_DAILY, currentHash);
-                  localStorage.setItem(HASH_DATE_KEY, TODAY_STR);
+                  localStorage.setItem(KEY_HAS_COUNTED_TOTAL, 'true');
+                  sessionStorage.setItem(KEY_SESSION_GUARD, 'true');
+                } catch (e) {}
+              }
+              if (isNewDaily && dailyVal !== null) {
+                try {
+                  localStorage.setItem(KEY_LAST_VISIT_DATE, TODAY_STR);
+                  sessionStorage.setItem(KEY_SESSION_GUARD, 'true');
                 } catch (e) {}
               }
 
-              if (results[0] !== null) displayTotal(results[0]);
-              if (results[1] !== null) displayDaily(results[1]);
+              if (totalVal !== null) displayTotal(totalVal);
+              if (dailyVal !== null) displayDaily(dailyVal);
               showCounter();
 
             } catch (err) {
               console.warn('Visitor counter error:', err);
-              // Fallback: try to show cached counts
-              var shown = false;
-              try {
-                var cachedTotal = localStorage.getItem(CACHE_TOTAL);
-                var cachedDaily = localStorage.getItem(CACHE_DAILY);
-                if (cachedTotal) { totalEl.textContent = parseInt(cachedTotal, 10).toLocaleString(); shown = true; }
-                if (cachedDaily) { todayEl.textContent = parseInt(cachedDaily, 10).toLocaleString(); shown = true; }
-              } catch (e) {}
-              if (shown) showCounter();
+              showCounter();
             }
           }
 
           initCounter();
 
-          // Auto-refresh counts every 15 seconds (read-only)
+          // Auto-refresh counts every 30 seconds (strictly read-only /get)
           setInterval(async function() {
-            var totalVal = await safeFetch(API_GET_TOTAL);
-            var dailyVal = await safeFetch(API_GET_DAILY);
+            var totalVal = await safeGet(API_GET_TOTAL);
+            var dailyVal = await safeGet(API_GET_DAILY);
             if (totalVal !== null) displayTotal(totalVal);
             if (dailyVal !== null) displayDaily(dailyVal);
-          }, 15000);
+          }, 30000);
         })();
       })();
     </script>
