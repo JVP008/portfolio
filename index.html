@@ -273,7 +273,7 @@
     </div>
 
     <!-- Unique Visitor Counter (Bottom Left Corner) -->
-    <div id="live-visitor-counter" class="live-visitor-counter" aria-live="polite" title="Unique Portfolio Visitors">
+    <div id="live-visitor-counter" class="live-visitor-counter" aria-live="polite" title="Today's Unique Visitors">
       <span class="visitor-pulse-dot" aria-hidden="true"></span>
       <svg class="visitor-icon" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
@@ -281,9 +281,6 @@
       </svg>
       <span class="visitor-text">today:</span>
       <span id="visitor-count-today" class="visitor-count">...</span>
-      <span class="visitor-separator" aria-hidden="true">·</span>
-      <span class="visitor-text">total:</span>
-      <span id="visitor-count-total" class="visitor-count">...</span>
     </div>
 
     <script>
@@ -1178,15 +1175,13 @@
         })();
 
         // ── Unique Visitor Counter (Persistent Device ID + Abacus API) ──
-        // Tracks both today's unique visitors and total unique visitors reliably
+        // Tracks today's unique visitors reliably
         (function initUniqueVisitorCounter() {
           var todayEl = document.getElementById('visitor-count-today');
-          var totalEl = document.getElementById('visitor-count-total');
           var counterWidget = document.getElementById('live-visitor-counter');
-          if (!todayEl || !totalEl || !counterWidget) return;
+          if (!todayEl || !counterWidget) return;
 
           var COUNTER_NS = 'jvp008-portfolio';
-          var TOTAL_KEY = 'unique-visits-v5';
 
           // Use local date (YYYY-MM-DD) so day roll-over aligns with visitor's calendar day
           var now = new Date();
@@ -1197,17 +1192,12 @@
           var DAILY_KEY = 'daily-v5-' + TODAY_STR;
 
           var BASE_URL = 'https://abacus.jasoncameron.dev';
-          var API_HIT_TOTAL = BASE_URL + '/hit/' + COUNTER_NS + '/' + TOTAL_KEY;
-          var API_GET_TOTAL = BASE_URL + '/get/' + COUNTER_NS + '/' + TOTAL_KEY;
           var API_HIT_DAILY = BASE_URL + '/hit/' + COUNTER_NS + '/' + DAILY_KEY;
           var API_GET_DAILY = BASE_URL + '/get/' + COUNTER_NS + '/' + DAILY_KEY;
 
           // localStorage / sessionStorage keys
-          var KEY_DEVICE_ID = 'visitor_device_id_v5';
-          var KEY_HAS_COUNTED_TOTAL = 'visitor_counted_total_v5';
           var KEY_LAST_VISIT_DATE = 'visitor_last_date_v5';
           var KEY_SESSION_GUARD = 'visitor_session_v5';
-          var CACHE_TOTAL = 'cached_visitor_total_v5';
           var CACHE_DAILY = 'cached_visitor_daily_v5';
 
           // Show the counter widget with a fade-in
@@ -1215,13 +1205,7 @@
             counterWidget.classList.add('visible');
           }
 
-          // Display counts and cache them
-          function displayTotal(count) {
-            if (typeof count === 'number' && !isNaN(count)) {
-              totalEl.textContent = count.toLocaleString();
-              try { localStorage.setItem(CACHE_TOTAL, count.toString()); } catch (e) {}
-            }
-          }
+          // Display count and cache it
           function displayDaily(count) {
             if (typeof count === 'number' && !isNaN(count)) {
               todayEl.textContent = count.toLocaleString();
@@ -1254,38 +1238,19 @@
           }
 
           async function initCounter() {
-            // First display cached values immediately if available for smooth loading
+            // First display cached value immediately if available for smooth loading
             try {
-              var cachedTotal = localStorage.getItem(CACHE_TOTAL);
               var cachedDaily = localStorage.getItem(CACHE_DAILY);
               var lastDate = localStorage.getItem(KEY_LAST_VISIT_DATE);
-              if (cachedTotal) totalEl.textContent = parseInt(cachedTotal, 10).toLocaleString();
               if (cachedDaily && lastDate === TODAY_STR) {
                 todayEl.textContent = parseInt(cachedDaily, 10).toLocaleString();
+                showCounter();
               }
-              if (cachedTotal || cachedDaily) showCounter();
             } catch (e) {}
 
             try {
-              // Retrieve or generate persistent device UUID
-              var deviceId = null;
-              try {
-                deviceId = localStorage.getItem(KEY_DEVICE_ID);
-                if (!deviceId) {
-                  deviceId = (typeof crypto !== 'undefined' && crypto.randomUUID)
-                    ? crypto.randomUUID()
-                    : 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 9);
-                  localStorage.setItem(KEY_DEVICE_ID, deviceId);
-                }
-              } catch (e) {
-                deviceId = 'session_' + Date.now().toString(36);
-              }
-
-              // Check if device has been counted for total and daily
-              var hasCountedTotal = false;
               var lastVisitedDate = null;
               try {
-                hasCountedTotal = localStorage.getItem(KEY_HAS_COUNTED_TOTAL) === 'true';
                 lastVisitedDate = localStorage.getItem(KEY_LAST_VISIT_DATE);
               } catch (e) {}
 
@@ -1295,26 +1260,11 @@
                 sessionHit = sessionStorage.getItem(KEY_SESSION_GUARD) === 'true';
               } catch (e) {}
 
-              var isNewTotal = !hasCountedTotal && !sessionHit;
               var isNewDaily = (lastVisitedDate !== TODAY_STR) && !sessionHit;
 
-              // Total count: HIT if truly new visitor, otherwise read-only GET
-              var totalPromise = isNewTotal ? safeHit(API_HIT_TOTAL) : safeGet(API_GET_TOTAL);
-
               // Daily count: HIT if truly new today, otherwise read-only GET
-              var dailyPromise = isNewDaily ? safeHit(API_HIT_DAILY) : safeGet(API_GET_DAILY);
+              var dailyVal = await (isNewDaily ? safeHit(API_HIT_DAILY) : safeGet(API_GET_DAILY));
 
-              var results = await Promise.all([totalPromise, dailyPromise]);
-              var totalVal = results[0];
-              var dailyVal = results[1];
-
-              // Mark as counted upon successful hit or confirmation
-              if (isNewTotal && totalVal !== null) {
-                try {
-                  localStorage.setItem(KEY_HAS_COUNTED_TOTAL, 'true');
-                  sessionStorage.setItem(KEY_SESSION_GUARD, 'true');
-                } catch (e) {}
-              }
               if (isNewDaily && dailyVal !== null) {
                 try {
                   localStorage.setItem(KEY_LAST_VISIT_DATE, TODAY_STR);
@@ -1322,7 +1272,6 @@
                 } catch (e) {}
               }
 
-              if (totalVal !== null) displayTotal(totalVal);
               if (dailyVal !== null) displayDaily(dailyVal);
               showCounter();
 
@@ -1334,11 +1283,9 @@
 
           initCounter();
 
-          // Auto-refresh counts every 30 seconds (strictly read-only /get)
+          // Auto-refresh count every 30 seconds (strictly read-only /get)
           setInterval(async function() {
-            var totalVal = await safeGet(API_GET_TOTAL);
             var dailyVal = await safeGet(API_GET_DAILY);
-            if (totalVal !== null) displayTotal(totalVal);
             if (dailyVal !== null) displayDaily(dailyVal);
           }, 30000);
         })();
